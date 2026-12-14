@@ -20,9 +20,7 @@ import sys
 import json
 import signal
 import fcntl
-import time
-import threading
-import subprocess
+from idle_control import HDMIManager, IdleWatcher
 import logging
 from pathlib import Path
 
@@ -131,142 +129,6 @@ class PWMController:
             return False
 
 
-# ── HDMI Manager ──────────────────────────────────────────────────────
-
-class HDMIManager:
-    """Snapshot and restore wlr-randr display state."""
-
-    def __init__(self):
-        self.saved_states = {}
-
-    def snapshot(self):
-        try:
-            text = subprocess.check_output(["wlr-randr"], text=True, timeout=5)
-        except (subprocess.CalledProcessError, FileNotFoundError,
-                subprocess.TimeoutExpired):
-            logging.error("wlr-randr failed — HDMI management unavailable")
-            return
-        self.saved_states = self._parse(text)
-
-    @staticmethod
-    def _parse(text):
-        states = {}
-        cur = None
-        for line in text.splitlines():
-            if not line or line[0] not in (" ", "\t"):
-                parts = line.split()
-                if parts:
-                    cur = parts[0]
-                    states[cur] = {
-                        "enabled": "(enabled)" in line,
-                        "mode": None, "pos": None,
-                        "transform": "normal", "scale": "1",
-                    }
-            elif cur and cur in states:
-                s = line.strip()
-                if "current" in s and "@" in s:
-                    p = s.split()
-                    if len(p) >= 3:
-                        states[cur]["mode"] = p[0]
-                elif s.startswith("Position:"):
-                    states[cur]["pos"] = s.split(":", 1)[1].strip()
-                elif s.startswith("Transform:"):
-                    states[cur]["transform"] = s.split(":", 1)[1].strip()
-                elif s.startswith("Scale:"):
-                    states[cur]["scale"] = s.split(":", 1)[1].strip()
-        return states
-
-    def outputs_off(self):
-        self.snapshot()
-        for name, st in self.saved_states.items():
-            if st["enabled"]:
-                try:
-                    subprocess.run(["wlr-randr", "--output", name, "--off"],
-                                   check=True, capture_output=True, timeout=5)
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                    logging.error("Failed to turn off %s", name)
-
-    def outputs_restore(self):
-        for name, st in self.saved_states.items():
-            if not st["enabled"]:
-                continue
-            cmd = ["wlr-randr", "--output", name, "--on"]
-            if st["mode"]:
-                cmd += ["--mode", st["mode"]]
-            if st["transform"] and st["transform"] != "normal":
-                cmd += ["--transform", st["transform"]]
-            if st["scale"] and st["scale"] != "1":
-                cmd += ["--scale", st["scale"]]
-            if st["pos"]:
-                cmd += ["--pos", st["pos"]]
-            try:
-                subprocess.run(cmd, check=True, capture_output=True, timeout=5)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-                logging.error("Failed to restore %s: %s", name, e)
-
-
-# ── Idle Watcher ──────────────────────────────────────────────────────
-
-class IdleWatcher(threading.Thread):
-    """Monitor input devices via evdev for idle detection."""
-
-    def __init__(self, on_idle, on_active):
-        super().__init__(daemon=True, name="idle-watcher")
-        self._on_idle = on_idle
-        self._on_active = on_active
-        self._stop = threading.Event()
-        self.timeout_sec = 300
-        self.last_input = time.monotonic()
-        self._idle = False
-
-    def update_timeout(self, minutes):
-        self.timeout_sec = max(60, minutes * 60)
-
-    def run(self):
-        try:
-            import evdev
-            import select as sel
-        except ImportError:
-            logging.error("python3-evdev not installed — idle detection disabled")
-            return
-
-        devices = []
-        for path in evdev.list_devices():
-            try:
-                devices.append(evdev.InputDevice(path))
-            except (PermissionError, OSError):
-                pass
-
-        if not devices:
-            logging.warning("No input devices accessible — is user in 'input' group?")
-            return
-
-        fds = {d.fd: d for d in devices}
-        logging.info("Idle watcher monitoring %d input devices", len(fds))
-
-        while not self._stop.is_set():
-            ready, _, _ = sel.select(list(fds.keys()), [], [], 1.0)
-            if ready:
-                for fd in ready:
-                    try:
-                        for _ in fds[fd].read():
-                            pass
-                    except (OSError, IOError):
-                        pass
-                self.last_input = time.monotonic()
-                if self._idle:
-                    self._idle = False
-                    GLib.idle_add(self._on_active)
-            else:
-                elapsed = time.monotonic() - self.last_input
-                if not self._idle and elapsed >= self.timeout_sec:
-                    self._idle = True
-                    GLib.idle_add(self._on_idle)
-
-    def stop(self):
-        self._stop.set()
-
-
 # ── Main Application ──────────────────────────────────────────────────
 
 class BrightnessApp:
@@ -277,7 +139,7 @@ class BrightnessApp:
         self.hdmi = HDMIManager()
         self.idle_watcher = None
         self.hdmi_off_timer = None
-        self.hdmi_is_off = False
+        self.restore_timer = None
         self._is_dimmed = False
         self.pre_dim_brightness = self.settings["brightness"]
         self.slider = None
@@ -439,8 +301,7 @@ class BrightnessApp:
 
     def _poll_external_changes(self):
         """Detect brightness changes made by other processes."""
-        if self.pwm.is_ready() and not self.hdmi_is_off \
-                and not self._is_dimmed:
+        if self.pwm.is_ready() and not self._is_dimmed:
             actual = self.pwm.get_brightness()
             if actual != self.settings["brightness"]:
                 self.settings["brightness"] = actual
@@ -654,7 +515,7 @@ class BrightnessApp:
 
     def _start_idle_watcher(self):
         self._stop_idle_watcher()
-        self.idle_watcher = IdleWatcher(on_idle=self._on_idle, on_active=self._on_active)
+        self.idle_watcher = IdleWatcher(self._on_idle, self._on_active, GLib.idle_add)
         self.idle_watcher.update_timeout(self.settings["auto_dim_minutes"])
         self.idle_watcher.start()
 
@@ -662,6 +523,8 @@ class BrightnessApp:
         if self.idle_watcher:
             self.idle_watcher.stop()
             self.idle_watcher = None
+        if self._is_dimmed:
+            self._on_active()
 
     def _on_idle(self):
         self.pre_dim_brightness = self.settings["brightness"]
@@ -677,15 +540,17 @@ class BrightnessApp:
         if self.hdmi_off_timer:
             GLib.source_remove(self.hdmi_off_timer)
             self.hdmi_off_timer = None
-        if self.hdmi_is_off:
-            self.hdmi.outputs_restore()
-            self.hdmi_is_off = False
-            GLib.timeout_add(500, self._restore_brightness_after_hdmi)
-        else:
-            self._restore_brightness()
-
-    def _restore_brightness_after_hdmi(self):
+        if self.hdmi.saved_states:
+            if self.hdmi.outputs_restore():
+                logging.info("HDMI enabled")
+            elif not self.restore_timer:
+                self.restore_timer = GLib.timeout_add_seconds(3, self._retry_restore)
         self._restore_brightness()
+
+    def _retry_restore(self):
+        if not self._is_dimmed and not self.hdmi.outputs_restore():
+            return True
+        self.restore_timer = None
         return False
 
     def _restore_brightness(self):
@@ -698,10 +563,11 @@ class BrightnessApp:
 
     def _hdmi_power_off(self):
         self.pwm.set_brightness(0)
-        self.hdmi.outputs_off()
-        self.hdmi_is_off = True
         self.hdmi_off_timer = None
-        logging.info("Extended idle: HDMI off")
+        if self.hdmi.outputs_off():
+            logging.info("Extended idle: HDMI off")
+        else:
+            logging.warning("Extended idle: backlight off, HDMI off unconfirmed")
         return False
 
     # ── Lifecycle ─────────────────────────────────────────────────
@@ -746,7 +612,10 @@ def main():
     logging.info("Brightness Control starting")
     try:
         app = BrightnessApp()
-        app.run()
+        try:
+            app.run()
+        finally:
+            app._stop_idle_watcher()
     except Exception as e:
         logging.exception("Fatal error: %s", e)
         raise

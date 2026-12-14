@@ -29,6 +29,37 @@ load.
 - **Configurable GPIO pin** (12, 13, 18, or 19)
 - **StatusIcon fallback** for X11 sessions
 
+## Idle and wake behavior in 1.3.0
+
+The idle watcher drops disconnected input handles and checks for new
+devices every two seconds. Restarting Emulator Manager's idle bridge can
+reuse an event number. The watcher reopens the replacement device without
+counting the disconnect as input. It waits for devices if none are present
+at startup. Auto-dim requires at least one accessible input device.
+
+On Wayland, extended idle turns the backlight off and disables active
+HDMI outputs through `wlr-randr`. Wake restores their resolution, refresh
+rate, position, transform and scale when available. If the saved layout
+fails, the app tries a simple enable and retries failed wake requests.
+Previously disabled and non-HDMI outputs are left alone. When output
+control is unavailable, backlight dimming and wake still work.
+
+Run `python3 -B -m unittest` from the checkout for simulated disconnects,
+event-number reuse, layout parsing and wake failures. On BookMac,
+restart `emulator-manager-idle.service` with `systemctl --user restart`,
+then check `~/.config/brightness-control/log.txt` for a disconnect and
+a replacement. After the idle timers expire, check the connector's
+`enabled` and `dpms` files under `/sys/class/drm/`. To simulate a touch
+shim wake, run the following command as the desktop user.
+
+```sh
+systemctl --user kill --kill-whom=main --signal=USR1 emulator-manager-idle.service
+```
+
+Check that HDMI is enabled and `wlr-randr` shows the original layout.
+The app now requires `idle_control.py` alongside `brightness-control.py`.
+The installer copies both.
+
 ## Boot Sequence
 
 The backlight stays OFF during early boot and turns on when the Plymouth

@@ -1,0 +1,181 @@
+"""Input hotplug and Wayland output management for Brightness Control."""
+
+import logging
+import re
+import select
+import subprocess
+import threading
+import time
+
+
+class IdleWatcher(threading.Thread):
+    """Keep a changing set of evdev handles without grabbing any devices."""
+
+    def __init__(self, on_idle, on_active, dispatch):
+        super().__init__(daemon=True, name="idle-watcher")
+        self._on_idle = on_idle
+        self._on_active = on_active
+        self._dispatch = dispatch
+        self._stopped = threading.Event()
+        self.timeout_sec = 300
+        self.last_input = time.monotonic()
+        self._idle = False
+
+    def update_timeout(self, minutes):
+        self.timeout_sec = max(60, minutes * 60)
+
+    def stop(self):
+        self._stopped.set()
+
+    def _notify(self, callback):
+        # A settings change can retire this watcher before GTK runs the callback.
+        def deliver():
+            if not self._stopped.is_set():
+                callback()
+            return False
+        self._dispatch(deliver)
+
+    def run(self):
+        try:
+            import evdev
+        except ImportError:
+            logging.error("python3-evdev missing, idle detection disabled")
+            return
+
+        poller = select.poll()
+        devices = {}
+        next_scan = 0
+
+        def discard(fd):
+            device = devices.pop(fd)
+            poller.unregister(fd)
+            logging.info("Input disconnected: %s", device.path)
+            try:
+                device.close()
+            except OSError:
+                pass
+
+        try:
+            while not self._stopped.is_set():
+                now = time.monotonic()
+                if now >= next_scan:
+                    next_scan = now + 2
+                    watched = {d.path for d in devices.values()}
+                    try:
+                        paths = set(evdev.list_devices())
+                    except OSError:
+                        paths = set()
+                    for path in paths - watched:
+                        try:
+                            device = evdev.InputDevice(path)
+                        except OSError:
+                            continue
+                        devices[device.fd] = device
+                        poller.register(device.fd, select.POLLIN)
+                        logging.info("Monitoring input: %s (%s)", path, device.name)
+
+                activity = False
+                for fd, flags in poller.poll(1000):
+                    # A removed node remains readable forever, even if the
+                    # kernel has already reused its /dev/input/eventN name.
+                    if flags & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                        discard(fd)
+                        continue
+                    try:
+                        events = list(devices[fd].read())
+                    except BlockingIOError:
+                        events = []
+                    except OSError:
+                        discard(fd)
+                        continue
+                    if not events:
+                        # Reopen on the next bounded scan instead of spinning.
+                        discard(fd)
+                    elif any(event.type != evdev.ecodes.EV_SYN for event in events):
+                        activity = True
+
+                now = time.monotonic()
+                if activity:
+                    self.last_input = now
+                    if self._idle:
+                        self._idle = False
+                        self._notify(self._on_active)
+                elif devices and not self._idle and now - self.last_input >= self.timeout_sec:
+                    self._idle = True
+                    self._notify(self._on_idle)
+        finally:
+            for device in devices.values():
+                device.close()
+
+
+class HDMIManager:
+    """Disable only active HDMI outputs and remember their Wayland layout."""
+
+    def __init__(self):
+        self.saved_states = {}
+
+    @staticmethod
+    def _parse(text):
+        states = {}
+        state = None
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            if not line[0].isspace():
+                state = {"enabled": "(enabled)" in line}
+                states[line.split()[0]] = state
+                continue
+            if state is None:
+                continue
+            key, _, value = line.strip().partition(":")
+            if key == "Enabled":
+                state["enabled"] = value.strip().lower() == "yes"
+            elif key in ("Position", "Transform", "Scale"):
+                field = "pos" if key == "Position" else key.lower()
+                state[field] = value.strip().replace(" ", "")
+            elif "current" in line:
+                mode = re.match(r"\s*(\d+x\d+)(?:\s*px,\s*|\s*@\s*)([\d.]+)\s*Hz", line)
+                if mode:
+                    state["mode"] = f"{mode[1]}@{mode[2]}Hz"
+        return states
+
+    def _query(self):
+        text = subprocess.check_output(["wlr-randr"], text=True, timeout=5)
+        return self._parse(text)
+
+    def _set(self, name, enabled, layout=None):
+        cmd = ["wlr-randr", "--output", name, "--on" if enabled else "--off"]
+        for field, value in (layout or {}).items():
+            if field != "enabled":
+                cmd.extend(["--" + field, value])
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, timeout=5)
+            observed = self._query().get(name, {})
+            return observed.get("enabled") == enabled
+        except (OSError, subprocess.SubprocessError) as exc:
+            logging.warning("Output change failed for %s: %s", name, exc)
+            return False
+
+    def outputs_off(self):
+        try:
+            states = self._query()
+        except (OSError, subprocess.SubprocessError) as exc:
+            logging.warning("Cannot query HDMI: %s", exc)
+            return False
+        for name, state in states.items():
+            if name.startswith("HDMI-") and state["enabled"]:
+                self.saved_states[name] = state
+                if not self._set(name, False):
+                    # A timeout can leave a partially applied change.
+                    logging.warning("Could not confirm HDMI off for %s", name)
+                    self.outputs_restore()
+                    return False
+        return bool(self.saved_states)
+
+    def outputs_restore(self):
+        for name, state in list(self.saved_states.items()):
+            if self._set(name, True, state) or self._set(name, True):
+                del self.saved_states[name]
+            else:
+                logging.error("Could not re-enable %s", name)
+        return not self.saved_states

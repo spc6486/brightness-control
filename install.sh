@@ -146,7 +146,7 @@ done
 info "Installing to $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR"
 
-for f in brightness-control.py brightness-control.svg \
+for f in brightness-control.py idle_control.py brightness-control.svg \
          pwm-setup.sh install.sh VERSION README.md LICENSE; do
     if [ -f "$SRC/$f" ]; then
         cp "$SRC/$f" "$INSTALL_DIR/"
@@ -321,9 +321,12 @@ dtoverlay pwm pin="$GPIO_PIN" func=4 2>/dev/null || true
 
 # ── Summary ──────────────────────────────────────────────
 
-PIN_PHYS=$(case $GPIO_PIN in
-    12) echo 32 ;; 13) echo 33 ;; 18) echo 12 ;; 19) echo 35 ;;
-esac)
+case "$GPIO_PIN" in
+    12) PIN_PHYS=32 ;;
+    13) PIN_PHYS=33 ;;
+    18) PIN_PHYS=12 ;;
+    19) PIN_PHYS=35 ;;
+esac
 
 echo ""
 echo -e "${GREEN}════════════════════════════════════════════════════════${NC}"
