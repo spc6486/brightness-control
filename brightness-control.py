@@ -19,6 +19,9 @@ import os
 import sys
 import json
 import signal
+import time
+import tempfile
+from power_profiles import DEFAULT_PROFILE, NAMES, detect_power, migrate, select
 import fcntl
 from idle_control import HDMIManager, IdleWatcher
 import logging
@@ -48,12 +51,8 @@ LOG_FILE = CONFIG_DIR / "log.txt"
 
 DEFAULT_SETTINGS = {
     "gpio_pin": 12,
-    "brightness": 100,
     "pwm_frequency": 25000,
-    "auto_dim_enabled": False,
-    "auto_dim_minutes": 5,
-    "hdmi_off_delay_minutes": 2,
-    "min_brightness": 10,
+    **DEFAULT_PROFILE,
 }
 
 
@@ -134,7 +133,16 @@ class PWMController:
 class BrightnessApp:
 
     def __init__(self):
-        self.settings = self._load_settings()
+        self.settings = migrate(self._load_settings())
+        self._syncing = False
+        self._dark = False
+        self._dim_at = None
+        self._stamp = None
+        self._detect = detect_power
+        self.detected = self._detect()
+        self.active = select(self.settings, self.detected)
+        self.settings.update(self.settings["profiles"][self.active])
+        self._save_settings()
         self.pwm = PWMController(self.settings["pwm_frequency"])
         self.hdmi = HDMIManager()
         self.idle_watcher = None
@@ -156,6 +164,7 @@ class BrightnessApp:
 
         self._build_indicator()
         self._build_menu()
+        self._sync_controls()
 
         if self.settings["auto_dim_enabled"]:
             self._start_idle_watcher()
@@ -171,19 +180,104 @@ class BrightnessApp:
                 with open(SETTINGS_FILE) as f:
                     saved = json.load(f)
                 merged = dict(DEFAULT_SETTINGS)
-                merged.update(saved)
+                if isinstance(saved, dict):
+                    merged.update(saved)
                 return merged
             except (json.JSONDecodeError, OSError):
                 logging.warning("Could not read settings, using defaults")
         return dict(DEFAULT_SETTINGS)
 
     def _save_settings(self):
+        self.settings["active_profile"] = self.active
+        self.settings["profiles"][self.active].update(
+            {key: self.settings[key] for key in DEFAULT_PROFILE})
+        tmp = None
         try:
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            with open(SETTINGS_FILE, "w") as f:
+            with tempfile.NamedTemporaryFile("w", dir=CONFIG_DIR, delete=False) as f:
+                tmp = Path(f.name)
                 json.dump(self.settings, f, indent=2)
+            tmp.replace(SETTINGS_FILE)
+            self._stamp = SETTINGS_FILE.stat().st_mtime_ns
         except OSError as e:
             logging.error("Failed to save settings: %s", e)
+            if tmp:
+                tmp.unlink(missing_ok=True)
+
+    def _source_label(self):
+        if self.settings["power_mode"] != "auto":
+            return "Manual"
+        return "Automatic" if self.detected else "Default (power source unavailable)"
+
+    def _sync_controls(self):
+        self._syncing = True
+        try:
+            label = "AC" if self.active == "ac" else "Battery"
+            self.profile_label.set_label(f"{label} · {self._source_label()}")
+            self.auto_dim_item.set_label("Auto-dim (%d min)" % self.settings["auto_dim_minutes"])
+            self.auto_dim_item.set_active(self.settings["auto_dim_enabled"])
+            if self.slider:
+                self.slider.get_adjustment().set_lower(self.settings["min_brightness"])
+            if self.settings_window:
+                self._source.set_text(self.profile_label.get_label())
+                for (name, key), control in self._controls.items():
+                    value = self.settings["profiles"][name][key]
+                    if key == "auto_dim_enabled":
+                        control.set_active(value)
+                    else:
+                        control.set_value(value)
+        finally:
+            self._syncing = False
+
+    def _apply_profile(self, name):
+        self.active = name
+        self.settings.update(self.settings["profiles"][name])
+        self._save_settings()
+        self._sync_controls()
+        self.pre_dim_brightness = self.settings["brightness"]
+        enabled = self.settings["auto_dim_enabled"]
+        if enabled:
+            if self.idle_watcher:
+                self.idle_watcher.update_timeout(self.settings["auto_dim_minutes"])
+            else:
+                self._start_idle_watcher()
+        # Source changes never light a sleeping panel. Keep the watcher until wake.
+        if self._dark:
+            return
+        if not enabled:
+            self._stop_idle_watcher()
+        if self._is_dimmed:
+            self._apply_dim()
+        else:
+            self.pwm.set_brightness(self.pre_dim_brightness)
+            self._update_ui(self.pre_dim_brightness)
+
+    def _check_power(self):
+        detected = self._detect()
+        changed = detected != self.detected
+        self.detected = detected
+        target = select(self.settings, detected)
+        if target != self.active:
+            self._save_settings()
+            self._apply_profile(target)
+            logging.info("Selected %s profile", target)
+        elif changed:
+            self._sync_controls()
+
+    def _external_settings(self):
+        # Serial clients write the active flat fields alongside their PWM change.
+        try:
+            stamp = SETTINGS_FILE.stat().st_mtime_ns
+            if stamp == self._stamp:
+                return
+            saved = json.loads(SETTINGS_FILE.read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(saved, dict):
+            return
+        self._stamp = stamp
+        enabled = saved.get("auto_dim_enabled")
+        if type(enabled) is bool and enabled != self.settings["auto_dim_enabled"]:
+            self.auto_dim_item.set_active(enabled)
 
     # ── Indicator / tray icon ─────────────────────────────────────
 
@@ -225,6 +319,10 @@ class BrightnessApp:
                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         self.menu = Gtk.Menu()
+
+        self.profile_label = Gtk.MenuItem()
+        self.profile_label.set_sensitive(False)
+        self.menu.append(self.profile_label)
 
         # Brightness label (informational)
         pct = self.settings["brightness"]
@@ -284,6 +382,7 @@ class BrightnessApp:
             self.settings["brightness"] = pct
             self._save_settings()
             self._update_ui(pct)
+            self._sync_controls()
 
     def _update_ui(self, pct):
         if self.brightness_label:
@@ -301,12 +400,15 @@ class BrightnessApp:
 
     def _poll_external_changes(self):
         """Detect brightness changes made by other processes."""
+        self._external_settings()
         if self.pwm.is_ready() and not self._is_dimmed:
             actual = self.pwm.get_brightness()
             if actual != self.settings["brightness"]:
                 self.settings["brightness"] = actual
                 self._save_settings()
                 self._update_ui(actual)
+                self._sync_controls()
+        self._check_power()
         return True
 
     # ── Brightness Window ─────────────────────────────────────────
@@ -353,6 +455,8 @@ class BrightnessApp:
         return True
 
     def _on_slider_changed(self, widget):
+        if self._syncing:
+            return
         pct = int(widget.get_value())
         self.pwm.set_brightness(pct)
         self.settings["brightness"] = pct
@@ -366,6 +470,7 @@ class BrightnessApp:
 
     def _deferred_save(self):
         self._save_settings()
+        self._sync_controls()
         self._save_timer = None
         return False
 
@@ -390,41 +495,41 @@ class BrightnessApp:
         grid.set_margin_end(16)
         row = 0
 
-        lbl = Gtk.Label(label="Auto-dim on idle:", xalign=0)
-        grid.attach(lbl, 0, row, 1, 1)
-        self._settings_auto_dim = Gtk.Switch()
-        self._settings_auto_dim.set_active(self.settings["auto_dim_enabled"])
-        self._settings_auto_dim.connect("notify::active", self._on_settings_auto_dim)
-        box = Gtk.Box()
-        box.pack_end(self._settings_auto_dim, False, False, 0)
-        grid.attach(box, 1, row, 1, 1)
+        grid.attach(Gtk.Label(label="Profile selection", xalign=0), 0, row, 1, 1)
+        mode = Gtk.ComboBoxText()
+        for key, title in (("auto", "Automatic"), ("ac", "Always AC"), ("battery", "Always battery")):
+            mode.append(key, title)
+        mode.set_active_id(self.settings["power_mode"])
+        mode.connect("changed", self._change_mode)
+        grid.attach(mode, 1, row, 2, 1)
         row += 1
-
-        lbl = Gtk.Label(label="Idle timeout (min):", xalign=0)
-        grid.attach(lbl, 0, row, 1, 1)
-        self._settings_idle_min = Gtk.SpinButton.new_with_range(1, 60, 1)
-        self._settings_idle_min.set_value(self.settings["auto_dim_minutes"])
-        self._settings_idle_min.connect("value-changed", self._on_settings_idle_min)
-        grid.attach(self._settings_idle_min, 1, row, 1, 1)
+        self._source = Gtk.Label(xalign=0)
+        grid.attach(self._source, 0, row, 3, 1)
         row += 1
-
-        lbl = Gtk.Label(label="Minimum brightness (%):", xalign=0)
-        grid.attach(lbl, 0, row, 1, 1)
-        self._settings_min_bright = Gtk.SpinButton.new_with_range(1, 50, 1)
-        self._settings_min_bright.set_value(self.settings["min_brightness"])
-        self._settings_min_bright.connect("value-changed", self._on_settings_min_bright)
-        grid.attach(self._settings_min_bright, 1, row, 1, 1)
+        self._controls = {}
+        for col, title in enumerate(("AC", "Battery"), 1):
+            grid.attach(Gtk.Label(label=title), col, row, 1, 1)
         row += 1
-
-        lbl = Gtk.Label(label="HDMI off after dim (min):", xalign=0)
-        grid.attach(lbl, 0, row, 1, 1)
-        self._settings_hdmi_delay = Gtk.SpinButton.new_with_range(
-            1, 30, 1)
-        self._settings_hdmi_delay.set_value(
-            self.settings["hdmi_off_delay_minutes"])
-        self._settings_hdmi_delay.connect(
-            "value-changed", self._on_settings_hdmi_delay)
-        grid.attach(self._settings_hdmi_delay, 1, row, 1, 1)
+        for key, title, lo, hi in (
+                ("brightness", "Brightness (%)", 1, 100),
+                ("auto_dim_enabled", "Auto-dim on idle", 0, 1),
+                ("auto_dim_minutes", "Idle before dim (min)", 1, 60),
+                ("min_brightness", "Dim level (%)", 1, 50),
+                ("hdmi_off_delay_minutes", "HDMI off after dim (min)", 0, 30)):
+            grid.attach(Gtk.Label(label=title, xalign=0), 0, row, 1, 1)
+            for col, name in enumerate(NAMES, 1):
+                if key == "auto_dim_enabled":
+                    control = Gtk.Switch()
+                    control.set_halign(Gtk.Align.CENTER)
+                    control.connect("notify::active", self._profile_switch, name)
+                else:
+                    control = Gtk.SpinButton.new_with_range(lo, hi, 1)
+                    control.connect("value-changed", self._profile_spin, name, key)
+                self._controls[name, key] = control
+                grid.attach(control, col, row, 1, 1)
+            row += 1
+        grid.attach(Gtk.Label(label="Set HDMI delay to 0 to stay dimmed.", xalign=0),
+                    0, row, 3, 1)
         row += 1
 
         # PWM frequency
@@ -436,7 +541,7 @@ class BrightnessApp:
             self.settings["pwm_frequency"])
         self._settings_frequency.connect(
             "value-changed", self._on_settings_frequency)
-        grid.attach(self._settings_frequency, 1, row, 1, 1)
+        grid.attach(self._settings_frequency, 1, row, 2, 1)
         row += 1
 
         hint = Gtk.Label(xalign=0)
@@ -444,7 +549,7 @@ class BrightnessApp:
             '<small>Lower values may improve dimming range.\n'
             'Increase if you hear whine or see flicker.</small>')
         hint.set_opacity(0.6)
-        grid.attach(hint, 0, row, 2, 1)
+        grid.attach(hint, 0, row, 3, 1)
         row += 1
 
         # GPIO pin (informational)
@@ -455,43 +560,42 @@ class BrightnessApp:
         grid.attach(pin_label, 1, row, 1, 1)
 
         win.add(grid)
-        win.show_all()
         self.settings_window = win
+        self._sync_controls()
+        win.show_all()
 
     def _on_settings_close(self, widget, event):
-        self.settings_window.hide()
         self.settings_window = None
-        return True
+        self._controls = {}
+        return False
 
-    def _on_settings_auto_dim(self, switch, gparam):
-        enabled = switch.get_active()
-        self.settings["auto_dim_enabled"] = enabled
-        self.auto_dim_item.set_active(enabled)
+    def _change_mode(self, combo):
+        self.settings["power_mode"] = combo.get_active_id()
         self._save_settings()
-        if enabled:
-            self._start_idle_watcher()
+        self._check_power()
+        self._sync_controls()
+
+    def _profile_switch(self, switch, _param, name):
+        self._edit_profile(name, "auto_dim_enabled", switch.get_active())
+
+    def _profile_spin(self, spin, name, key):
+        self._edit_profile(name, key, spin.get_value_as_int())
+
+    def _edit_profile(self, name, key, value):
+        if self._syncing:
+            return
+        profile = self.settings["profiles"][name]
+        profile[key] = value
+        if profile["min_brightness"] > profile["brightness"]:
+            if key == "brightness":
+                profile["min_brightness"] = value
+            else:
+                profile["brightness"] = profile["min_brightness"]
+        if name == self.active:
+            self._apply_profile(name)
         else:
-            self._stop_idle_watcher()
-
-    def _on_settings_idle_min(self, spin):
-        val = int(spin.get_value())
-        self.settings["auto_dim_minutes"] = val
-        self.auto_dim_item.set_label("Auto-dim (%d min)" % val)
-        self._save_settings()
-        if self.idle_watcher:
-            self.idle_watcher.update_timeout(val)
-
-    def _on_settings_min_bright(self, spin):
-        val = int(spin.get_value())
-        self.settings["min_brightness"] = val
-        self._save_settings()
-        if self.slider:
-            self.slider.get_adjustment().set_lower(val)
-
-    def _on_settings_hdmi_delay(self, spin):
-        val = int(spin.get_value())
-        self.settings["hdmi_off_delay_minutes"] = val
-        self._save_settings()
+            self._save_settings()
+            self._sync_controls()
 
     def _on_settings_frequency(self, spin):
         val = int(spin.get_value())
@@ -506,12 +610,7 @@ class BrightnessApp:
     # ── Auto-Dim / Idle ───────────────────────────────────────────
 
     def _on_auto_dim_toggled(self, widget):
-        self.settings["auto_dim_enabled"] = widget.get_active()
-        self._save_settings()
-        if widget.get_active():
-            self._start_idle_watcher()
-        else:
-            self._stop_idle_watcher()
+        self._edit_profile(self.active, "auto_dim_enabled", widget.get_active())
 
     def _start_idle_watcher(self):
         self._stop_idle_watcher()
@@ -529,14 +628,24 @@ class BrightnessApp:
     def _on_idle(self):
         self.pre_dim_brightness = self.settings["brightness"]
         self._is_dimmed = True
-        self.pwm.set_brightness(self.settings["min_brightness"])
-        self._update_ui(self.settings["min_brightness"])
-        logging.info("Idle: dimmed to %d%%", self.settings["min_brightness"])
+        self._dim_at = time.monotonic()
+        self._apply_dim()
+
+    def _apply_dim(self):
+        if self.hdmi_off_timer:
+            GLib.source_remove(self.hdmi_off_timer)
+            self.hdmi_off_timer = None
+        level = min(self.settings["brightness"], self.settings["min_brightness"])
+        self.pwm.set_brightness(level)
+        self._update_ui(level)
+        logging.info("Idle: dimmed to %d%%", level)
         delay = self.settings["hdmi_off_delay_minutes"] * 60
-        self.hdmi_off_timer = GLib.timeout_add_seconds(
-            delay, self._hdmi_power_off)
+        if delay:
+            remaining = max(1, int(self._dim_at + delay - time.monotonic() + 0.999))
+            self.hdmi_off_timer = GLib.timeout_add_seconds(remaining, self._hdmi_power_off)
 
     def _on_active(self):
+        self._dark = False
         if self.hdmi_off_timer:
             GLib.source_remove(self.hdmi_off_timer)
             self.hdmi_off_timer = None
@@ -546,6 +655,8 @@ class BrightnessApp:
             elif not self.restore_timer:
                 self.restore_timer = GLib.timeout_add_seconds(3, self._retry_restore)
         self._restore_brightness()
+        if not self.settings["auto_dim_enabled"] and self.idle_watcher:
+            self._stop_idle_watcher()
 
     def _retry_restore(self):
         if not self._is_dimmed and not self.hdmi.outputs_restore():
@@ -562,6 +673,7 @@ class BrightnessApp:
         logging.info("Active: restored to %d%%", self.pre_dim_brightness)
 
     def _hdmi_power_off(self):
+        self._dark = True
         self.pwm.set_brightness(0)
         self.hdmi_off_timer = None
         if self.hdmi.outputs_off():
