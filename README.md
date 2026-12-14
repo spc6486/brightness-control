@@ -1,5 +1,7 @@
 # Brightness Control
 
+**Version 1.4.0**
+
 Display backlight brightness control for Raspberry Pi 5 using RP1 hardware PWM.
 
 ## Overview
@@ -16,8 +18,8 @@ load.
 ## Features
 
 - **System tray indicator** with vertical slider and quick presets
-- **Settings dialog** for idle timeout, minimum brightness, HDMI off delay,
-  and PWM frequency
+- **AC and battery profiles** with independent brightness, idle timeout, dim level and HDMI-off delay
+- **Automatic or manual selection** without a required battery service
 - **Hardware PWM** at 25 kHz via sysfs (flicker-free, CPU-independent)
 - **Auto-dim** on idle with configurable timeout
 - **HDMI power-off** after extended idle, with full display state restore
@@ -29,7 +31,39 @@ load.
 - **Configurable GPIO pin** (12, 13, 18, or 19)
 - **StatusIcon fallback** for X11 sessions
 
-## Idle and wake behavior in 1.3.0
+## Power profiles
+
+Open **Settings** to edit the AC and Battery columns. Edits save immediately.
+Changing an inactive profile leaves the current display alone. Tray presets,
+the slider and external PWM changes while awake update the active profile.
+The dim level also sets the slider minimum. The dimmer never raises brightness.
+The HDMI delay starts after dimming. Set it to **0** to stay dimmed until input.
+Turning off auto-dim disables both idle actions for that profile.
+
+**Automatic** checks power alongside the existing two-second PWM check.
+The first usable source wins.
+
+1. A valid, up-to-five-second-old Battery Monitor snapshot at
+   `/run/battery-monitor/status.json` with a boolean `ac_power` value.
+2. Linux system power supplies under `/sys/class/power_supply`. Online mains
+   or a charging battery selects AC. Discharging selects Battery. Device-scoped
+   peripheral batteries are ignored.
+3. AC as a standalone default if power is unknown. Missing, stale, malformed
+   or inaccessible Battery Monitor data is normal and needs no setup.
+
+Choose **Always AC** or **Always battery** to use either profile without
+automatic detection. Neither Battery Monitor nor Emulator Manager is required.
+Profiles do not select display timings, CPU policies or battery shutdown actions.
+PWM frequency and GPIO settings are shared across profiles.
+
+On upgrade, each profile starts with your previous settings. The tray stores
+both under `profiles.ac` and `profiles.battery` in `settings.json`. It also
+keeps the active values at the top level for the boot script and existing
+clients. The boot script uses the last saved level until the desktop tray
+selects the current profile. A source change while HDMI is off leaves it off.
+The next input restores the new profile's brightness and the saved layout.
+
+## Idle and wake behavior
 
 The idle watcher drops disconnected input handles and checks for new
 devices every two seconds. Restarting Emulator Manager's idle bridge can
@@ -44,21 +78,27 @@ fails, the app tries a simple enable and retries failed wake requests.
 Previously disabled and non-HDMI outputs are left alone. When output
 control is unavailable, backlight dimming and wake still work.
 
-Run `python3 -B -m unittest` from the checkout for simulated disconnects,
-event-number reuse, layout parsing and wake failures. On BookMac,
-restart `emulator-manager-idle.service` with `systemctl --user restart`,
-then check `~/.config/brightness-control/log.txt` for a disconnect and
-a replacement. After the idle timers expire, check the connector's
-`enabled` and `dpms` files under `/sys/class/drm/`. To simulate a touch
-shim wake, run the following command as the desktop user.
+## Testing
+
+Run the following checks from the checkout. The unit suite covers profile
+migration, missing or stale telemetry, Linux power detection, input hotplug
+and display restoration. The GTK check needs a desktop session and uses
+temporary settings and simulated PWM, HDMI and input devices.
 
 ```sh
-systemctl --user kill --kill-whom=main --signal=USR1 emulator-manager-idle.service
+python3 -B -m unittest
+python3 -B tests/gtk_profiles.py
 ```
 
-Check that HDMI is enabled and `wlr-randr` shows the original layout.
-The app now requires `idle_control.py` alongside `brightness-control.py`.
-The installer copies both.
+To check hardware wake, select each profile manually and wait for both
+timers to expire. Use a key press or touch to wake the display. Check that
+the selected brightness returns. On Wayland compare the active mode,
+position, transform and scale in `wlr-randr` before and after wake. Return
+profile selection to its previous setting when finished.
+
+On installations with Emulator Manager, you can also simulate input with
+`systemctl --user kill --kill-whom=main --signal=USR1 emulator-manager-idle.service`.
+Check `~/.config/brightness-control/log.txt` for dim, HDMI and wake events.
 
 ## Boot Sequence
 
@@ -81,6 +121,19 @@ sudo bash install.sh 13    # GPIO13, physical pin 33
 sudo bash install.sh 18    # GPIO18, physical pin 12
 sudo bash install.sh 19    # GPIO19, physical pin 35
 ```
+
+### Upgrade and verify
+
+Quit the tray app, update the checkout and run the installer with your
+existing GPIO pin. Omitting the pin selects GPIO12 even on upgrade.
+The installer copies `power_profiles.py` and `idle_control.py` alongside
+the tray script. Run `brightness-control` as your desktop user or log in
+again to start the updated tray.
+
+Check that `cat /opt/brightness-control/VERSION` prints `1.4.0`. The tray
+menu shows the active profile. Open **Settings** to verify the two columns.
+If automatic detection reports that the power source is unavailable,
+the AC profile remains usable without installing any additional services.
 
 ## Uninstallation
 
@@ -166,16 +219,21 @@ your board.
 
 ## Configuration
 
-User settings: `~/.config/brightness-control/settings.json`
+The tray writes `~/.config/brightness-control/settings.json`. Each profile
+stores the five brightness and idle fields below. The tray mirrors the
+active profile at the top level for compatibility. Use **Settings** to edit
+profiles so the mirrored values stay in sync.
 
 | Key                   | Default | Description                          |
 |-----------------------|---------|--------------------------------------|
+| power_mode            | auto    | auto, ac or battery                  |
+| active_profile        | ac      | Last selected profile                |
 | gpio_pin              | 12      | Hardware PWM GPIO (12, 13, 18, 19)   |
 | brightness            | 100     | Last-set brightness percentage       |
 | pwm_frequency         | 25000   | PWM frequency in Hz (board-dependent)|
 | auto_dim_enabled      | false   | Enable idle dimming                  |
 | auto_dim_minutes      | 5       | Minutes of idle before auto-dim      |
-| hdmi_off_delay_minutes| 2       | Minutes after dim before HDMI off    |
+| hdmi_off_delay_minutes| 2       | Minutes after dim, 0 keeps HDMI on   |
 | min_brightness        | 10      | Minimum brightness percentage        |
 
 ### PWM Frequency
