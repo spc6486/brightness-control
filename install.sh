@@ -146,7 +146,7 @@ done
 info "Installing to $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR"
 
-for f in brightness-control.py idle_control.py power_profiles.py brightness-control.svg \
+for f in brightness-control.py idle_control.py ddc.py power_profiles.py brightness-control.svg \
          pwm-setup.sh install.sh VERSION README.md LICENSE; do
     if [ -f "$SRC/$f" ]; then
         cp "$SRC/$f" "$INSTALL_DIR/"

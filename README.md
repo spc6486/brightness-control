@@ -1,6 +1,6 @@
 # Brightness Control
 
-**Version 1.4.0**
+**Version 1.5.0**
 
 Display backlight brightness control for Raspberry Pi 5 using RP1 hardware PWM.
 
@@ -78,11 +78,49 @@ fails, the app tries a simple enable and retries failed wake requests.
 Previously disabled and non-HDMI outputs are left alone. When output
 control is unavailable, backlight dimming and wake still work.
 
+## Optional DDC/CI accelerated standby
+
+Off by default. Some HDMI controllers keep drawing power for about a
+minute after signal loss. DDC/CI can put a compatible controller into
+standby immediately. One approval applies to both profiles. The existing
+dim and HDMI timers still decide **when** to sleep. No Battery Monitor,
+refresh-rate change or extra background service is needed.
+
+1. Use Wayland with one active HDMI display. Enable DDC/CI in the display
+   menu if required. Install `python3-smbus2` with
+   `sudo apt install python3-smbus2` if missing. The desktop user needs
+   access to the HDMI connector's DDC adapter. The installer does not
+   grant access to I²C devices.
+2. With the display power switch accessible, choose **Settings → Test and
+   enable DDC/CI standby…**. Confirm to start. The app checks the display's
+   advertised power modes, turns the screen off for six seconds and then
+   automatically requests wake.
+3. Verify that the panel actually slept, the picture returned and the
+   orientation is correct. Choose **Yes** within 20 seconds to save. A
+   failed test, cancellation or timeout leaves ordinary standby in place.
+   If the panel stays dark, power-cycle the display. Use **Disable DDC/CI
+   standby** to clear approval.
+
+The saved `ddc_approval` fingerprint combines the machine ID, connector name
+and EDID. Repeat the test after changing hardware. Identical controllers
+may report the same EDID, especially on cloned systems. Disable the option
+before swapping panels or copying a system image.
+
+Only the DRM connector's `ddc` link selects the bus. The app checks identity
+before each command. It disables HDMI first, sends D6 value 04, then leaves
+the sleeping monitor alone. On wake it sends D6 value 01 before restoring
+the saved layout and checks power after the controller settles. A failed
+preflight uses ordinary HDMI. An uncertain standby write still arms wake
+recovery. A failed standby write or unconfirmed wake suspends acceleration
+for the session. HDMI layout restoration falls back to simple enable and up
+to three delayed retries. See `~/.config/brightness-control/log.txt` for
+failures and accelerated standby events.
+
 ## Testing
 
 Run the following checks from the checkout. The unit suite covers profile
 migration, missing or stale telemetry, Linux power detection, input hotplug
-and display restoration. The GTK check needs a desktop session and uses
+and display restoration, DDC identity checks and communication failures. The GTK check needs a desktop session and uses
 temporary settings and simulated PWM, HDMI and input devices.
 
 ```sh
@@ -126,11 +164,11 @@ sudo bash install.sh 19    # GPIO19, physical pin 35
 
 Quit the tray app, update the checkout and run the installer with your
 existing GPIO pin. Omitting the pin selects GPIO12 even on upgrade.
-The installer copies `power_profiles.py` and `idle_control.py` alongside
+The installer copies `ddc.py`, `power_profiles.py` and `idle_control.py` alongside
 the tray script. Run `brightness-control` as your desktop user or log in
 again to start the updated tray.
 
-Check that `cat /opt/brightness-control/VERSION` prints `1.4.0`. The tray
+Check that `cat /opt/brightness-control/VERSION` prints `1.5.0`. The tray
 menu shows the active profile. Open **Settings** to verify the two columns.
 If automatic detection reports that the power source is unavailable,
 the AC profile remains usable without installing any additional services.
@@ -279,6 +317,7 @@ echo 20000 > "$CHIP/pwm0/duty_cycle"   # 20000/40000 = 50%
 - gir1.2-ayatanaappindicator3-0.1, ayatana-indicator-application
 - python3-evdev (idle detection)
 - wlr-randr (HDMI power management, Wayland only)
+- python3-smbus2 (optional, only for DDC/CI)
 
 ## License
 

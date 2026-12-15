@@ -51,3 +51,38 @@ with tempfile.TemporaryDirectory() as tmp:
     a._check_power()
     assert a.active == "ac"
     print("PASS GTK profile controls, slider, source changes and wake")
+
+    # A trial can use a temporary token, but settings must stay unchanged
+    # until the wake succeeds and the user explicitly confirms the picture.
+    from unittest.mock import patch
+    import json
+    token = "a" * 64
+    a.hdmi.saved_states = {}
+    a.hdmi.probe.return_value = token
+    a.hdmi.approval = None
+    a.hdmi.accelerated = True
+    a._ddc_dialog = Mock(side_effect=[True, False, True, True, True, False])
+    with patch.object(m.GLib, "timeout_add") as delay:
+        for accept in (False, True):
+            a._configure_ddc(a._ddc_button)
+            assert "ddc_approval" not in json.loads(m.SETTINGS_FILE.read_text())
+            assert a._dark and a._testing_ddc
+            ms, finish, candidate = delay.call_args.args
+            assert ms == 6000 and candidate == token
+            finish(candidate)
+            assert not a._dark and not a._testing_ddc
+            expected = token if accept else None
+            assert a.hdmi.approval == expected
+            assert json.loads(m.SETTINGS_FILE.read_text()).get("ddc_approval") == expected
+        a._configure_ddc(a._ddc_button)
+        assert not a.hdmi.approval
+        a.hdmi.accelerated = False
+        a._configure_ddc(a._ddc_button)
+        a._finish_ddc_test(token)
+        assert not a.hdmi.approval
+        assert "ddc_approval" not in json.loads(m.SETTINGS_FILE.read_text())
+    a.hdmi.outputs_restore.return_value = False
+    a._retries_left = 3
+    with patch.object(m.logging, "error"):
+        assert [a._retry_restore() for _ in range(3)] == [True, True, False]
+    print("PASS compatibility approval, rejection, disable and bounded retries")
