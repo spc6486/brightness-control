@@ -1,5 +1,6 @@
 """Input hotplug and Wayland output management for Brightness Control."""
 
+import ddc
 import logging
 import re
 import select
@@ -113,6 +114,40 @@ class HDMIManager:
 
     def __init__(self):
         self.saved_states = {}
+        self.approval = None
+        self.pending = {}
+        self.accelerated = False
+
+    def probe(self):
+        """Test one unambiguous active display. Never scan unrelated buses."""
+        try:
+            active = [name for name, state in self._query().items()
+                      if name.startswith("HDMI-") and state["enabled"]]
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return ddc.request("probe", active[0]) if len(active) == 1 else None
+
+    def _standby(self, name):
+        token = self.approval
+        # Even a timed-out write may have put the panel to sleep.
+        self.pending[name] = token
+        time.sleep(.25)
+        self.accelerated = bool(ddc.request("off", name, token))
+        if not self.accelerated:
+            self.approval = None
+            logging.warning("DDC suspended for this session, retaining wake recovery")
+
+    def _confirm_wake(self, name, token):
+        time.sleep(2)
+        if not ddc.request("check", name, token):
+            # Some controllers expose DDC only once HDMI is transmitting.
+            ddc.request("on", name, token)
+            time.sleep(1)
+            if not ddc.request("check", name, token):
+                logging.warning("DDC wake unconfirmed, using standard HDMI for this session")
+                self.accelerated = False
+                self.approval = None
+
 
     @staticmethod
     def _parse(text):
@@ -157,11 +192,19 @@ class HDMIManager:
             return False
 
     def outputs_off(self):
+        self.accelerated = False
+        if self.saved_states:
+            return False
         try:
             states = self._query()
         except (OSError, subprocess.SubprocessError) as exc:
             logging.warning("Cannot query HDMI: %s", exc)
             return False
+        active = [n for n, state in states.items() if n.startswith("HDMI-") and state["enabled"]]
+        target = None
+        if self.approval and len(active) == 1:
+            if ddc.request("check", active[0], self.approval):
+                target = active[0]
         for name, state in states.items():
             if name.startswith("HDMI-") and state["enabled"]:
                 self.saved_states[name] = state
@@ -170,11 +213,23 @@ class HDMIManager:
                     logging.warning("Could not confirm HDMI off for %s", name)
                     self.outputs_restore()
                     return False
+        if target:
+            self._standby(target)
         return bool(self.saved_states)
 
     def outputs_restore(self):
         for name, state in list(self.saved_states.items()):
-            if self._set(name, True, state) or self._set(name, True):
+            token = self.pending.pop(name, None)
+            if token:
+                ddc.request("on", name, token)
+                time.sleep(.55)
+            restored = self._set(name, True, state)
+            if not restored:
+                self.accelerated = False
+                restored = self._set(name, True)
+            if token:
+                self._confirm_wake(name, token)
+            if restored:
                 del self.saved_states[name]
             else:
                 logging.error("Could not re-enable %s", name)

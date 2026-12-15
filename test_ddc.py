@@ -1,0 +1,130 @@
+"""DDC/CI tests use fake DRM files and no hardware."""
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import ddc
+from idle_control import HDMIManager
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            machine = root / "machine"
+            machine.write_text("pi")
+            port = root / "card1-HDMI-A-1"
+            port.mkdir()
+            (port / "status").write_text("connected")
+            (root / "i2c-22").mkdir()
+            (port / "ddc").symlink_to(root / "i2c-22")
+            edid = bytearray(128)
+            edid[1:7] = b"\xff" * 6
+            edid[-1] = -sum(edid) % 256
+            (port / "edid").write_bytes(edid)
+            bus, token = ddc.identify("HDMI-A-1", root, machine)
+            self.assertEqual(bus, 22)
+            machine.write_text("other-pi")
+            self.assertNotEqual(token, ddc.identify("HDMI-A-1", root, machine)[1])
+            edid[10] += 1
+            (port / "edid").write_bytes(edid)
+            with self.assertRaises(ValueError):
+                ddc.identify("HDMI-A-1", root, machine)
+
+    @patch("ddc.time.sleep")
+    def test_caps(self, sleep):
+        for values in (b"01 04 05", b"01 05", b"04"):
+            data = b"vcp(D6(" + values + b"))"
+            replies = [b"\xe3\0\0" + data, b"\xe3\0" + bytes([len(data)])]
+            with patch("ddc.exchange", side_effect=replies):
+                if values == b"01 04 05":
+                    ddc.capabilities(None)
+                else:
+                    with self.assertRaises(ValueError):
+                        ddc.capabilities(None)
+
+    @patch("ddc.time.sleep")
+    def test_only_retry_reads(self, sleep):
+        with patch("ddc._exchange", side_effect=[ValueError(), b"ok"]) as exchange:
+            self.assertEqual(ddc.exchange(None, [1, 0xd6], 11), b"ok")
+            self.assertEqual(exchange.call_count, 2)
+        with patch("ddc._exchange", side_effect=OSError()) as exchange:
+            with self.assertRaises(OSError):
+                ddc.exchange(None, [3, 0xd6, 0, 4])
+            self.assertEqual(exchange.call_count, 1)
+
+    def test_timeout(self):
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("ddc", 2)):
+            with self.assertLogs(level="WARNING"):
+                self.assertIsNone(ddc.request("probe", "HDMI-A-1"))
+
+
+class StandbyTests(unittest.TestCase):
+    def setUp(self):
+        self.m = HDMIManager()
+        self.outputs = {"HDMI-A-1": {"enabled": True}}
+        self.events = []
+        self.m._query = lambda: self.outputs
+
+        def change(name, enabled, layout=None):
+            self.events.append("enable" if enabled else "disable")
+            return True
+
+        self.m._set = change
+        self.fail = set()
+
+        def request(action, output, token):
+            self.events.append(action)
+            return None if action in self.fail else "token"
+
+        for mock in (patch("ddc.request", side_effect=request), patch("time.sleep")):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def cycle(self):
+        self.assertTrue(self.m.outputs_off())
+        self.assertTrue(self.m.outputs_restore())
+
+    def test_default(self):
+        self.cycle()
+        self.assertEqual(self.events, ["disable", "enable"])
+
+    def test_multiple_outputs(self):
+        self.m.approval = "token"
+        self.outputs["HDMI-A-2"] = {"enabled": True}
+        self.assertIsNone(self.m.probe())
+        self.cycle()
+        self.assertEqual(self.events, ["disable"] * 2 + ["enable"] * 2)
+
+    def test_identity_mismatch(self):
+        self.m.approval = "token"
+        self.fail.add("check")
+        self.cycle()
+        self.assertEqual(self.events, ["check", "disable", "enable"])
+
+    def test_order(self):
+        self.m.approval = "token"
+        self.cycle()
+        self.assertEqual(self.events, ["check", "disable", "off", "on", "enable", "check"])
+        self.assertTrue(self.m.accelerated)
+
+    def test_ambiguous_write(self):
+        self.m.approval = "token"
+        self.fail.add("off")
+        with self.assertLogs(level="WARNING"):
+            self.cycle()
+        self.assertIn("on", self.events)
+        self.assertIsNone(self.m.approval)
+        self.assertFalse(self.m.accelerated)
+
+    def test_failed_confirmation(self):
+        self.m.approval = "token"
+        self.assertTrue(self.m.outputs_off())
+        self.fail.update(["on", "check"])
+        with self.assertLogs(level="WARNING"):
+            self.assertTrue(self.m.outputs_restore())
+        self.assertEqual(self.events.count("on"), 2)
+        self.assertIn("enable", self.events)
+        self.assertIsNone(self.m.approval)

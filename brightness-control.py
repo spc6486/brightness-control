@@ -145,6 +145,10 @@ class BrightnessApp:
         self._save_settings()
         self.pwm = PWMController(self.settings["pwm_frequency"])
         self.hdmi = HDMIManager()
+        token = self.settings.get("ddc_approval")
+        if isinstance(token, str) and len(token) == 64:
+            self.hdmi.approval = token
+        self._testing_ddc = False
         self.idle_watcher = None
         self.hdmi_off_timer = None
         self.restore_timer = None
@@ -532,6 +536,12 @@ class BrightnessApp:
                     0, row, 3, 1)
         row += 1
 
+        self._ddc_button = Gtk.Button()
+        self._ddc_button.connect("clicked", self._configure_ddc)
+        self._ddc_label()
+        grid.attach(self._ddc_button, 0, row, 3, 1)
+        row += 1
+
         # PWM frequency
         lbl = Gtk.Label(label="PWM frequency (Hz):", xalign=0)
         grid.attach(lbl, 0, row, 1, 1)
@@ -564,7 +574,75 @@ class BrightnessApp:
         self._sync_controls()
         win.show_all()
 
+    def _ddc_label(self):
+        self._ddc_button.set_label("Disable DDC/CI standby" if self.settings.get("ddc_approval")
+                                   else "Test and enable DDC/CI standby…")
+
+    def _ddc_dialog(self, text, confirm=False):
+        dialog = Gtk.MessageDialog(transient_for=self.settings_window, modal=True,
+                                   message_type=Gtk.MessageType.QUESTION if confirm else Gtk.MessageType.INFO,
+                                   buttons=Gtk.ButtonsType.YES_NO if confirm else Gtk.ButtonsType.OK,
+                                   text=text)
+        dialog.set_default_response(Gtk.ResponseType.NO if confirm else Gtk.ResponseType.OK)
+        timer = GLib.timeout_add_seconds(20, dialog.response, Gtk.ResponseType.NO)
+        try:
+            return dialog.run() == Gtk.ResponseType.YES
+        finally:
+            if GLib.MainContext.default().find_source_by_id(timer):
+                GLib.source_remove(timer)
+            dialog.destroy()
+
+    def _configure_ddc(self, button):
+        if self.settings.pop("ddc_approval", None):
+            self.hdmi.approval = None
+            self._save_settings()
+            self._ddc_label()
+            return
+        if self._is_dimmed or self.hdmi.saved_states or self._testing_ddc:
+            return
+        if not self._ddc_dialog("Test standby for six seconds? The display should wake automatically. "
+                                "Only test with physical access to the display power switch.", True):
+            return
+        token = self.hdmi.probe()
+        if not token:
+            self._ddc_dialog("Cannot verify one compatible HDMI display. Check DDC/CI support, "
+                             "I²C permissions and python3-smbus2. Standard standby remains active.")
+            return
+        self._testing_ddc = True
+        self.settings_window.set_sensitive(False)
+        self.hdmi.approval = token
+        self._on_idle()
+        if self.hdmi_off_timer:
+            GLib.source_remove(self.hdmi_off_timer)
+        self._hdmi_power_off()
+        GLib.timeout_add(6000, self._finish_ddc_test, token)
+
+    def _finish_ddc_test(self, token):
+        try:
+            if not self._dark:
+                return False
+            self._on_active()
+            passed = (self.hdmi.accelerated and not self.hdmi.saved_states
+                      and self.hdmi.approval == token)
+            self.hdmi.approval = None
+            if not passed:
+                self._ddc_dialog("Standby or wake could not be verified. Standard standby remains active.")
+            elif self._ddc_dialog("Did the display sleep and wake correctly? Choose Yes within "
+                                  "20 seconds to enable DDC/CI for this display.", True):
+                self.settings["ddc_approval"] = token
+                self.hdmi.approval = token
+                self._save_settings()
+        finally:
+            self._testing_ddc = False
+            self.hdmi.approval = self.settings.get("ddc_approval")
+            if self.settings_window:
+                self.settings_window.set_sensitive(True)
+                self._ddc_label()
+        return False
+
     def _on_settings_close(self, widget, event):
+        if self._testing_ddc:
+            return True
         self.settings_window = None
         self._controls = {}
         return False
@@ -626,6 +704,8 @@ class BrightnessApp:
             self._on_active()
 
     def _on_idle(self):
+        if self._is_dimmed:
+            return
         self.pre_dim_brightness = self.settings["brightness"]
         self._is_dimmed = True
         self._dim_at = time.monotonic()
@@ -653,6 +733,7 @@ class BrightnessApp:
             if self.hdmi.outputs_restore():
                 logging.info("HDMI enabled")
             elif not self.restore_timer:
+                self._retries_left = 3
                 self.restore_timer = GLib.timeout_add_seconds(3, self._retry_restore)
         self._restore_brightness()
         if not self.settings["auto_dim_enabled"] and self.idle_watcher:
@@ -660,7 +741,10 @@ class BrightnessApp:
 
     def _retry_restore(self):
         if not self._is_dimmed and not self.hdmi.outputs_restore():
-            return True
+            self._retries_left -= 1
+            if self._retries_left > 0:
+                return True
+            logging.error("HDMI wake retries exhausted, retaining layout for next wake")
         self.restore_timer = None
         return False
 
@@ -677,7 +761,7 @@ class BrightnessApp:
         self.pwm.set_brightness(0)
         self.hdmi_off_timer = None
         if self.hdmi.outputs_off():
-            logging.info("Extended idle: HDMI off")
+            logging.info("Extended idle: HDMI off%s", " (DDC/CI)" if self.hdmi.accelerated else "")
         else:
             logging.warning("Extended idle: backlight off, HDMI off unconfirmed")
         return False
@@ -727,6 +811,8 @@ def main():
         try:
             app.run()
         finally:
+            if app._dark:
+                app._on_active()
             app._stop_idle_watcher()
     except Exception as e:
         logging.exception("Fatal error: %s", e)
