@@ -116,6 +116,7 @@ class HDMIManager:
         self.saved_states = {}
         self.approval = None
         self.pending = {}
+        self.powered_down = set()
         self.accelerated = False
 
     def probe(self):
@@ -191,6 +192,55 @@ class HDMIManager:
             logging.warning("Output change failed for %s: %s", name, exc)
             return False
 
+    @staticmethod
+    def _power_state():
+        try:
+            return subprocess.check_output(["wlopm"], text=True, timeout=1).splitlines()
+        except (OSError, subprocess.SubprocessError):
+            return []
+
+    def _power(self, name, on):
+        action = "on" if on else "off"
+        try:
+            subprocess.run(["wlopm", "--" + action, name], check=True,
+                           capture_output=True, timeout=2)
+            return f"{name} {action}" in self._power_state()
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _power_off(self, name):
+        # Removing the last logical output can orphan keyboard focus.
+        # Limit power-only standby to a single approved DDC display.
+        if self._power_state() != [f"{name} on"]:
+            return False
+        self.powered_down.add(name)
+        if self._power(name, False):
+            logging.info("HDMI power off with layout retained on %s", name)
+            return True
+        # A timeout can leave the display off. Reverse it before falling
+        # back and remember any uncertain state for the wake retries.
+        if self._power(name, True):
+            self.powered_down.discard(name)
+        return False
+
+    def _restore(self, name, state):
+        if name in self.powered_down:
+            if self._power(name, True):
+                try:
+                    if self._query().get(name) == state:
+                        return True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            logging.warning("Power-only wake unconfirmed on %s, restoring layout", name)
+        restored = self._set(name, True, state)
+        if not restored:
+            self.accelerated = False
+            restored = self._set(name, True)
+        # A logically enabled output can still have its power switched off.
+        if restored and name in self.powered_down and f"{name} off" in self._power_state():
+            return self._power(name, True)
+        return restored
+
     def outputs_off(self):
         self.accelerated = False
         if self.saved_states:
@@ -208,6 +258,8 @@ class HDMIManager:
         for name, state in states.items():
             if name.startswith("HDMI-") and state["enabled"]:
                 self.saved_states[name] = state
+                if name == target and len(states) == 1 and self._power_off(name):
+                    continue
                 if not self._set(name, False):
                     # A timeout can leave a partially applied change.
                     logging.warning("Could not confirm HDMI off for %s", name)
@@ -223,13 +275,11 @@ class HDMIManager:
             if token:
                 ddc.request("on", name, token)
                 time.sleep(.55)
-            restored = self._set(name, True, state)
-            if not restored:
-                self.accelerated = False
-                restored = self._set(name, True)
+            restored = self._restore(name, state)
             if token:
                 self._confirm_wake(name, token)
             if restored:
+                self.powered_down.discard(name)
                 del self.saved_states[name]
             else:
                 logging.error("Could not re-enable %s", name)

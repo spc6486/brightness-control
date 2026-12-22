@@ -66,6 +66,7 @@ class StandbyTests(unittest.TestCase):
         self.m = HDMIManager()
         self.outputs = {"HDMI-A-1": {"enabled": True}}
         self.events = []
+        self.m._power_state = lambda: []
         self.m._query = lambda: self.outputs
 
         def change(name, enabled, layout=None):
@@ -128,3 +129,57 @@ class StandbyTests(unittest.TestCase):
         self.assertEqual(self.events.count("on"), 2)
         self.assertIn("enable", self.events)
         self.assertIsNone(self.m.approval)
+
+    def power_mock(self, results):
+        self.m.approval = "token"
+        self.m._power_state = lambda: ["HDMI-A-1 on"]
+        responses = iter(results)
+        def power(name, enabled):
+            self.events.append("power-on" if enabled else "power-off")
+            return next(responses)
+        self.m._power = power
+
+    def test_retain_single_output(self):
+        self.power_mock([True, True])
+        self.cycle()
+        self.assertEqual(self.events, ["check", "power-off", "off", "on", "power-on", "check"])
+        self.assertFalse(self.m.powered_down)
+
+    def test_uncertain_power_off(self):
+        self.power_mock([False, True])
+        self.cycle()
+        self.assertEqual(self.events, ["check", "power-off", "power-on", "disable",
+                                       "off", "on", "enable", "check"])
+
+    def test_power_restore_layout(self):
+        self.power_mock([True, True])
+        self.assertTrue(self.m.outputs_off())
+        self.outputs["HDMI-A-1"] = {"enabled": True, "scale": "1"}
+        with self.assertLogs(level="WARNING"):
+            self.assertTrue(self.m.outputs_restore())
+        self.assertIn("enable", self.events)
+
+    def test_keep_failed_wake_for_retry(self):
+        self.power_mock([True, False, False, True])
+        self.assertTrue(self.m.outputs_off())
+        self.m._power_state = lambda: ["HDMI-A-1 off"]
+        with self.assertLogs(level="WARNING"):
+            self.assertFalse(self.m.outputs_restore())
+        self.assertTrue(self.m.saved_states)
+        self.assertTrue(self.m.powered_down)
+        self.assertTrue(self.m.outputs_restore())
+        self.assertFalse(self.m.powered_down)
+        self.assertEqual(self.events.count("on"), 1)
+
+    def test_ambiguous_display(self):
+        self.power_mock([])
+        self.m._power_state = lambda: ["HDMI-A-1 on", "DP-1 on"]
+        self.cycle()
+        self.assertIn("disable", self.events)
+
+    def test_optional_power_tool(self):
+        m = HDMIManager()
+        with patch("subprocess.check_output", side_effect=FileNotFoundError()):
+            self.assertFalse(m._power_off("HDMI-A-1"))
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("wlopm", 2)):
+            self.assertFalse(m._power("HDMI-A-1", True))
