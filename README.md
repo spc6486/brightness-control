@@ -1,6 +1,6 @@
 # Brightness Control
 
-**Version 1.5.0**
+**Version 1.5.1**
 
 Display backlight brightness control for Raspberry Pi 5 using RP1 hardware PWM.
 
@@ -71,8 +71,9 @@ reuse an event number. The watcher reopens the replacement device without
 counting the disconnect as input. It waits for devices if none are present
 at startup. Auto-dim requires at least one accessible input device.
 
-On Wayland, extended idle turns the backlight off. The standard path disables
-active HDMI outputs through `wlr-randr`. Wake restores their resolution, refresh
+On Wayland, extended idle turns the backlight off. When all active outputs are
+HDMI, `wlopm` switches off their power while preserving the desktop. With a
+non-HDMI display still active, the app disables HDMI through `wlr-randr`. Wake restores their resolution, refresh
 rate, position, transform and scale when available. If the saved layout
 fails, the app tries a simple enable and retries failed wake requests.
 Previously disabled and non-HDMI outputs are left alone. When output
@@ -106,12 +107,12 @@ and EDID. Repeat the test after changing hardware. Identical controllers
 may report the same EDID, especially on cloned systems. Disable the option
 before swapping panels or copying a system image.
 
-When the approved HDMI output is the only display and `wlopm` reports
-it on, the app requests power off without removing the output from
+Even if DDC/CI is disabled or its preflight check fails,
+when HDMI is the only active display type, the app requests power off without removing the output from
 the desktop. This preserves fullscreen focus and avoids restarting the
 panel on compositors that would otherwise switch to a headless output.
 The app verifies power state at each transition. An unsupported or failed
-power request falls back to the standard path. Wake also checks the
+power request leaves the layout intact and falls back to backlight-only standby. Wake also checks the
 saved layout and restores it through `wlr-randr` when needed. No background
 power polling runs during standby. Look for `HDMI power off with layout
 retained` in the log to identify this path.
@@ -178,7 +179,7 @@ The installer copies `ddc.py`, `power_profiles.py` and `idle_control.py` alongsi
 the tray script. Run `brightness-control` as your desktop user or log in
 again to start the updated tray.
 
-Check that `cat /opt/brightness-control/VERSION` prints `1.5.0`. The tray
+Check that `cat /opt/brightness-control/VERSION` prints `1.5.1`. The tray
 menu shows the active profile. Open **Settings** to verify the two columns.
 If automatic detection reports that the power source is unavailable,
 the AC profile remains usable without installing any additional services.
@@ -327,7 +328,7 @@ echo 20000 > "$CHIP/pwm0/duty_cycle"   # 20000/40000 = 50%
 - gir1.2-ayatanaappindicator3-0.1, ayatana-indicator-application
 - python3-evdev (idle detection)
 - wlr-randr (HDMI power management, Wayland only)
-- wlopm (optional, keeps the approved single HDMI output registered during standby)
+- wlopm (optional, required for HDMI power-off on HDMI-only desktops)
 - python3-smbus2 (optional, only for DDC/CI)
 
 ## License

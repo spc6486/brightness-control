@@ -210,8 +210,7 @@ class HDMIManager:
 
     def _power_off(self, name):
         # Removing the last logical output can orphan keyboard focus.
-        # Limit power-only standby to a single approved DDC display.
-        if self._power_state() != [f"{name} on"]:
+        if f"{name} on" not in self._power_state():
             return False
         self.powered_down.add(name)
         if self._power(name, False):
@@ -237,7 +236,7 @@ class HDMIManager:
             self.accelerated = False
             restored = self._set(name, True)
         # A logically enabled output can still have its power switched off.
-        if restored and name in self.powered_down and f"{name} off" in self._power_state():
+        if restored and name in self.powered_down and f"{name} on" not in self._power_state():
             return self._power(name, True)
         return restored
 
@@ -251,6 +250,13 @@ class HDMIManager:
             logging.warning("Cannot query HDMI: %s", exc)
             return False
         active = [n for n, state in states.items() if n.startswith("HDMI-") and state["enabled"]]
+        # DDC approval controls only the extra panel command. Never remove
+        # the last desktop output, even if DDC fails or has been suspended.
+        retain_layout = len(active) == sum(state["enabled"] for state in states.values())
+        if active and retain_layout and sorted(self._power_state()) != sorted(
+                f"{name} on" for name in active):
+            logging.warning("Cannot confirm display power state, retaining layout")
+            return False
         target = None
         if self.approval and len(active) == 1:
             if ddc.request("check", active[0], self.approval):
@@ -258,8 +264,13 @@ class HDMIManager:
         for name, state in states.items():
             if name.startswith("HDMI-") and state["enabled"]:
                 self.saved_states[name] = state
-                if name == target and len(states) == 1 and self._power_off(name):
-                    continue
+                if retain_layout:
+                    if self._power_off(name):
+                        continue
+                    if name not in self.powered_down:
+                        del self.saved_states[name]
+                    self.outputs_restore()
+                    return False
                 if not self._set(name, False):
                     # A timeout can leave a partially applied change.
                     logging.warning("Could not confirm HDMI off for %s", name)
