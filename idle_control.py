@@ -116,6 +116,7 @@ class HDMIManager:
         self.saved_states = {}
         self.approval = None
         self.pending = {}
+        self.verify_after_restore = {}
         self.powered_down = set()
         self.accelerated = False
 
@@ -143,11 +144,13 @@ class HDMIManager:
         if not ddc.request("check", name, token):
             # Some controllers expose DDC only once HDMI is transmitting.
             ddc.request("on", name, token)
-            time.sleep(1)
+            time.sleep(2)
             if not ddc.request("check", name, token):
                 logging.warning("DDC wake unconfirmed, using standard HDMI for this session")
                 self.accelerated = False
                 self.approval = None
+            else:
+                logging.info("DDC panel wake recovered on %s", name)
 
 
     @staticmethod
@@ -278,6 +281,10 @@ class HDMIManager:
                     return False
         if target:
             self._standby(target)
+        elif self.approval and len(active) == 1:
+            # A failed preflight rules out D6 off. The panel may still enter
+            # standby on signal loss and need D6 on after HDMI returns.
+            self.verify_after_restore[active[0]] = self.approval
         return bool(self.saved_states)
 
     def outputs_restore(self):
@@ -290,6 +297,10 @@ class HDMIManager:
             if token:
                 self._confirm_wake(name, token)
             if restored:
+                fallback = self.verify_after_restore.pop(name, None)
+                if fallback and fallback == self.approval:
+                    # The helper revalidates the display identity on every call.
+                    self._confirm_wake(name, fallback)
                 self.powered_down.discard(name)
                 del self.saved_states[name]
             else:

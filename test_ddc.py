@@ -103,10 +103,28 @@ class StandbyTests(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.events, ["power-off"] * 2 + ["power-on"] * 2)
 
-    def test_identity_mismatch(self):
+    def test_preflight_failure_panel_already_awake(self):
         self.m.approval = "token"
         self.fail.add("check")
-        self.cycle()
+        self.assertTrue(self.m.outputs_off())
+        self.fail.clear()
+        self.assertTrue(self.m.outputs_restore())
+        self.assertEqual(self.events, ["check", "power-off", "power-on", "check"])
+
+    def test_preflight_failure_panel_asleep(self):
+        self.m.approval = "token"
+        with patch("ddc.request", side_effect=[None, None, "token", "token"]) as req:
+            self.cycle()
+        self.assertEqual([c.args[0] for c in req.call_args_list], ["check", "check", "on", "check"])
+        self.assertTrue(all(c.args[1:] == ("HDMI-A-1", "token") for c in req.call_args_list))
+        self.assertFalse(self.m.verify_after_restore)
+
+    def test_revoked_approval(self):
+        self.m.approval = "token"
+        self.fail.add("check")
+        self.assertTrue(self.m.outputs_off())
+        self.m.approval = None
+        self.assertTrue(self.m.outputs_restore())
         self.assertEqual(self.events, ["check", "power-off", "power-on"])
 
     def test_no_power_tool_keeps_desktop(self):

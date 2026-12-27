@@ -121,7 +121,10 @@ Only the DRM connector's `ddc` link selects the bus. The app checks identity
 before each command. It disables HDMI first, sends D6 value 04, then leaves
 the sleeping monitor alone. On wake it sends D6 value 01 before restoring
 the saved layout and checks power after the controller settles. A failed
-preflight uses ordinary HDMI. An uncertain standby write still arms wake
+preflight skips the standby write. After HDMI returns, the app checks the
+approved panel and sends one wake command if power-on is unconfirmed.
+Each request still requires a matching display fingerprint.
+An uncertain standby write still arms wake
 recovery. A failed standby write or unconfirmed wake suspends acceleration
 for the session. HDMI layout restoration falls back to simple enable and up
 to three delayed retries. See `~/.config/brightness-control/log.txt` for
