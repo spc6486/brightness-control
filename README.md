@@ -1,6 +1,6 @@
 # Brightness Control
 
-**Version 1.5.1**
+**Version 1.5.2**
 
 Display backlight brightness control for Raspberry Pi 5 using RP1 hardware PWM.
 
@@ -23,6 +23,7 @@ load.
 - **Hardware PWM** at 25 kHz via sysfs (flicker-free, CPU-independent)
 - **Auto-dim** on idle with configurable timeout
 - **HDMI power-off** after extended idle, with full display state restore
+- **Optional DDC/CI standby** with early backlight restoration and asynchronous panel verification
 - **Brightness persistence** across reboots
 - **Boot-dark support** — backlight held OFF until Plymouth splash via
   `gpio=` firmware directive and two-stage systemd startup
@@ -73,8 +74,9 @@ at startup. Auto-dim requires at least one accessible input device.
 
 On Wayland, extended idle turns the backlight off. When all active outputs are
 HDMI, `wlopm` switches off their power while preserving the desktop. With a
-non-HDMI display still active, the app disables HDMI through `wlr-randr`. Wake restores their resolution, refresh
-rate, position, transform and scale when available. If the saved layout
+non-HDMI display still active, the app disables HDMI through `wlr-randr`.
+Wake restores each HDMI output’s resolution, refresh rate, position,
+transform and scale when available. If the saved layout
 fails, the app tries a simple enable and retries failed wake requests.
 Previously disabled and non-HDMI outputs are left alone. When output
 control is unavailable, backlight dimming and wake still work.
@@ -87,8 +89,9 @@ standby immediately. One approval applies to both profiles. The existing
 dim and HDMI timers still decide **when** to sleep. No Battery Monitor,
 refresh-rate change or extra background service is needed.
 
-1. Use Wayland with one active HDMI display. Enable DDC/CI in the display
-   menu if required. Install `python3-smbus2` with
+1. Use Wayland with one active HDMI display. On an HDMI-only desktop,
+   check that `wlopm` lists the active display as on. Enable DDC/CI in the
+   display menu if required. Install `python3-smbus2` with
    `sudo apt install python3-smbus2` if missing. The desktop user needs
    access to the HDMI connector's DDC adapter. The installer does not
    grant access to I²C devices.
@@ -107,35 +110,42 @@ and EDID. Repeat the test after changing hardware. Identical controllers
 may report the same EDID, especially on cloned systems. Disable the option
 before swapping panels or copying a system image.
 
-Even if DDC/CI is disabled or its preflight check fails,
-when HDMI is the only active display type, the app requests power off without removing the output from
-the desktop. This preserves fullscreen focus and avoids restarting the
-panel on compositors that would otherwise switch to a headless output.
-The app verifies power state at each transition. An unsupported or failed
-power request leaves the layout intact and falls back to backlight-only standby. Wake also checks the
-saved layout and restores it through `wlr-randr` when needed. No background
-power polling runs during standby. Look for `HDMI power off with layout
-retained` in the log to identify this path.
+### Wake and recovery in 1.5.2
 
-Only the DRM connector's `ddc` link selects the bus. The app checks identity
-before each command. It disables HDMI first, sends D6 value 04, then leaves
-the sleeping monitor alone. On wake it sends D6 value 01 before restoring
-the saved layout and checks power after the controller settles. A failed
-preflight skips the standby write. After HDMI returns, the app checks the
-approved panel and sends one wake command if power-on is unconfirmed.
-Each request still requires a matching display fingerprint.
-An uncertain standby write still arms wake
-recovery. A failed standby write or unconfirmed wake suspends acceleration
-for the session. HDMI layout restoration falls back to simple enable and up
-to three delayed retries. See `~/.config/brightness-control/log.txt` for
-failures and accelerated standby events.
+On HDMI-only desktops, Brightness Control keeps the output in the desktop
+layout even when DDC/CI is disabled or its preflight check fails. This
+preserves fullscreen focus. If the compositor cannot confirm power-off,
+the app falls back to backlight-only standby. Look for
+`HDMI power off with layout retained` in the log.
+
+The app uses the DRM connector's `ddc` link to select the bus and checks
+the display fingerprint before each command. After a successful preflight,
+it turns off HDMI, sends D6 value 04 and leaves the sleeping monitor alone.
+
+On wake, the app sends D6 value 01 and allows 550 ms for controller startup.
+It restores the backlight as soon as the HDMI restore attempt finishes.
+A temporary worker waits two seconds and checks panel power while the tray
+stays responsive. If power is unconfirmed, it sends one recovery command
+and checks again after two seconds. A final read two seconds later allows
+time for a brief disconnect without repeating the power command.
+
+- A failed preflight skips both the standby write and initial wake command.
+  The approved panel still gets the background check and recovery.
+- An uncertain standby write still arms wake recovery. A failed write or
+  unconfirmed wake suspends acceleration for the session.
+- If restoring the saved HDMI layout fails, the app tries a simple enable
+  and up to three delayed retries.
+- The compatibility test waits for verification before offering to save
+  approval. Disabling DDC/CI cancels pending checks. Exiting the app lets
+  outstanding wake recovery finish.
 
 ## Testing
 
 Run the following checks from the checkout. The unit suite covers profile
 migration, missing or stale telemetry, Linux power detection, input hotplug
-and display restoration, DDC identity checks and communication failures. The GTK check needs a desktop session and uses
-temporary settings and simulated PWM, HDMI and input devices.
+and display restoration, DDC identity checks, recovery after a disconnect,
+and cancellation of asynchronous checks. The GTK check needs a desktop
+session and uses temporary settings and simulated PWM, HDMI and input devices.
 
 ```sh
 python3 -B -m unittest
@@ -151,6 +161,8 @@ profile selection to its previous setting when finished.
 On installations with Emulator Manager, you can also simulate input with
 `systemctl --user kill --kill-whom=main --signal=USR1 emulator-manager-idle.service`.
 Check `~/.config/brightness-control/log.txt` for dim, HDMI and wake events.
+`Active: restored` records the brightness setting. `DDC panel power confirmed`
+records the later panel response. Neither measures when the picture becomes visible.
 
 ## Boot Sequence
 
@@ -182,7 +194,7 @@ The installer copies `ddc.py`, `power_profiles.py` and `idle_control.py` alongsi
 the tray script. Run `brightness-control` as your desktop user or log in
 again to start the updated tray.
 
-Check that `cat /opt/brightness-control/VERSION` prints `1.5.1`. The tray
+Check that `cat /opt/brightness-control/VERSION` prints `1.5.2`. The tray
 menu shows the active profile. Open **Settings** to verify the two columns.
 If automatic detection reports that the power source is unavailable,
 the AC profile remains usable without installing any additional services.

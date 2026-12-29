@@ -2,6 +2,7 @@
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -84,7 +85,8 @@ class StandbyTests(unittest.TestCase):
             self.events.append(action)
             return None if action in self.fail else "token"
 
-        for mock in (patch("ddc.request", side_effect=request), patch("time.sleep")):
+        for mock in (patch("ddc.request", side_effect=request), patch("time.sleep"),
+                     patch("idle_control._WakeCheck._settle", return_value=True)):
             mock.start()
             self.addCleanup(mock.stop)
 
@@ -126,6 +128,14 @@ class StandbyTests(unittest.TestCase):
         self.m.approval = None
         self.assertTrue(self.m.outputs_restore())
         self.assertEqual(self.events, ["check", "power-off", "power-on"])
+
+    def test_disconnect_after_recovery_rechecks_without_rewriting(self):
+        self.m.approval = "token"
+        with patch("ddc.request", side_effect=[None, None, "token", None, "token"]) as req:
+            self.cycle()
+        self.assertEqual([c.args[0] for c in req.call_args_list],
+                         ["check", "check", "on", "check", "check"])
+        self.assertEqual(self.m.approval, "token")
 
     def test_no_power_tool_keeps_desktop(self):
         self.m._power_state = lambda: []
@@ -170,6 +180,82 @@ class StandbyTests(unittest.TestCase):
         self.assertEqual(self.events.count("on"), 2)
         self.assertIn("power-on", self.events)
         self.assertIsNone(self.m.approval)
+
+    def test_async_restore_returns_before_panel_check(self):
+        queued = []
+        self.m._dispatch = queued.append
+        self.m.approval = "token"
+        gate = threading.Event()
+        with patch("idle_control._WakeCheck._settle", side_effect=lambda: gate.wait(2)):
+            try:
+                self.cycle()
+                self.assertFalse(self.m.saved_states)
+                self.assertEqual(self.events, ["check", "power-off", "off", "on", "power-on"])
+                self.assertTrue(self.m._wake_check.is_alive())
+            finally:
+                gate.set()
+                self.m.finish_wake()
+        self.assertEqual(self.events[-1], "check")
+        self.assertFalse(queued.pop()())
+
+    def test_async_failure_applied_only_on_owner_thread(self):
+        queued = []
+        self.m._dispatch = queued.append
+        self.m.approval = "token"
+        self.fail.add("check")
+        self.cycle()
+        self.m._wake_check.join(2)
+        self.assertEqual(self.events, ["check", "power-off", "power-on", "check", "on", "check", "check"])
+        self.assertEqual(self.m.approval, "token")
+        with self.assertLogs(level="WARNING"):
+            self.assertFalse(queued.pop()())
+        self.assertIsNone(self.m.approval)
+        self.assertIsNone(self.m._wake_check)
+
+    def test_cancel_during_check_prevents_recovery_write(self):
+        queued = []
+        self.m._dispatch = queued.append
+        self.m.approval = "token"
+        self.fail.add("check")
+        self.assertTrue(self.m.outputs_off())
+        entered = threading.Event()
+
+        def stalled_check(*args):
+            entered.set()
+            self.m._wake_check.cancelled.wait(2)
+
+        with patch("ddc.request", side_effect=stalled_check) as req:
+            self.assertTrue(self.m.outputs_restore())
+            self.assertTrue(entered.wait(2))
+            self.m.finish_wake(cancel=True)
+            req.assert_called_once_with("check", "HDMI-A-1", "token")
+        self.m.approval = "replacement"
+        self.assertFalse(queued.pop()())
+        self.assertEqual(self.m.approval, "replacement")
+
+    def test_new_standby_consumes_previous_failure_once(self):
+        queued = []
+        self.m._dispatch = queued.append
+        self.m.approval = "token"
+        self.fail.add("check")
+        self.cycle()
+        with self.assertLogs(level="WARNING"):
+            self.assertTrue(self.m.outputs_off())
+        self.assertIsNone(self.m.approval)
+        self.assertEqual(self.events[-2:], ["check", "power-off"])
+        self.m.approval = "replacement"
+        self.assertFalse(queued.pop()())
+        self.assertEqual(self.m.approval, "replacement")
+
+    def test_async_worker_unavailable_keeps_recovery(self):
+        self.m._dispatch = Mock()
+        self.m.approval = "token"
+        with patch("idle_control._WakeCheck.start", side_effect=RuntimeError()), \
+                self.assertLogs(level="ERROR"):
+            self.cycle()
+        self.assertEqual(self.events[-2:], ["power-on", "check"])
+        self.m._dispatch.assert_not_called()
+        self.assertIsNone(self.m._wake_check)
 
     def power_mock(self, results):
         self.m.approval = "token"

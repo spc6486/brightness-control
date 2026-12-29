@@ -144,7 +144,7 @@ class BrightnessApp:
         self.settings.update(self.settings["profiles"][self.active])
         self._save_settings()
         self.pwm = PWMController(self.settings["pwm_frequency"])
-        self.hdmi = HDMIManager()
+        self.hdmi = HDMIManager(GLib.idle_add)
         token = self.settings.get("ddc_approval")
         if isinstance(token, str) and len(token) == 64:
             self.hdmi.approval = token
@@ -594,6 +594,7 @@ class BrightnessApp:
 
     def _configure_ddc(self, button):
         if self.settings.pop("ddc_approval", None):
+            self.hdmi.finish_wake(cancel=True)
             self.hdmi.approval = None
             self._save_settings()
             self._ddc_label()
@@ -619,9 +620,14 @@ class BrightnessApp:
 
     def _finish_ddc_test(self, token):
         try:
-            if not self._dark:
+            # The user may have woken the panel before the trial timer fired.
+            # Never approve an interrupted trial or an unverified power state.
+            interrupted = not self._dark
+            if not interrupted:
+                self._on_active()
+            self.hdmi.finish_wake()
+            if interrupted:
                 return False
-            self._on_active()
             passed = (self.hdmi.accelerated and not self.hdmi.saved_states
                       and self.hdmi.approval == token)
             self.hdmi.approval = None
@@ -814,6 +820,7 @@ def main():
             if app._dark:
                 app._on_active()
             app._stop_idle_watcher()
+            app.hdmi.finish_wake()
     except Exception as e:
         logging.exception("Fatal error: %s", e)
         raise

@@ -109,10 +109,50 @@ class IdleWatcher(threading.Thread):
                 device.close()
 
 
+class _WakeCheck(threading.Thread):
+    """One bounded panel check. Only the owner thread changes HDMIManager."""
+
+    def __init__(self, name, token, notify):
+        super().__init__(name="ddc-wake")
+        self.output = name
+        self.token = token
+        self.notify = notify
+        self.cancelled = threading.Event()
+        self.confirmed = False
+
+    def _settle(self):
+        return not self.cancelled.wait(2)
+
+    def run(self):
+        try:
+            if not self._settle():
+                return
+            self.confirmed = bool(ddc.request("check", self.output, self.token))
+            if self.confirmed or self.cancelled.is_set():
+                return
+            # Some controllers only accept DDC once HDMI is transmitting.
+            ddc.request("on", self.output, self.token)
+            # The connector may briefly disappear after D6 on. Allow one
+            # extra read after settling, never another recovery write.
+            for _ in range(2):
+                if not self._settle():
+                    return
+                if ddc.request("check", self.output, self.token):
+                    self.confirmed = True
+                    logging.info("DDC panel wake recovered on %s", self.output)
+                    return
+        except Exception:
+            logging.exception("DDC wake check failed on %s", self.output)
+        finally:
+            self.notify(self)
+
+
 class HDMIManager:
     """Disable only active HDMI outputs and remember their Wayland layout."""
 
-    def __init__(self):
+    def __init__(self, dispatch=None):
+        self._dispatch = dispatch
+        self._wake_check = None
         self.saved_states = {}
         self.approval = None
         self.pending = {}
@@ -140,18 +180,44 @@ class HDMIManager:
             logging.warning("DDC suspended for this session, retaining wake recovery")
 
     def _confirm_wake(self, name, token):
-        time.sleep(2)
-        if not ddc.request("check", name, token):
-            # Some controllers expose DDC only once HDMI is transmitting.
-            ddc.request("on", name, token)
-            time.sleep(2)
-            if not ddc.request("check", name, token):
+        self.finish_wake()
+
+        def notify(check):
+            self._dispatch(lambda: self._complete_wake(check))
+
+        check = _WakeCheck(name, token, notify if self._dispatch else self._complete_wake)
+        self._wake_check = check
+        if self._dispatch:
+            try:
+                check.start()
+                return
+            except RuntimeError:
+                logging.exception("Cannot start wake worker, checking synchronously")
+                check.notify = self._complete_wake
+        check.run()
+
+    def _complete_wake(self, check):
+        # A queued GTK callback may arrive after cancellation or another cycle.
+        if check is not self._wake_check:
+            return False
+        self._wake_check = None
+        if not check.cancelled.is_set():
+            if check.confirmed:
+                logging.info("DDC panel power confirmed on %s", check.output)
+            else:
                 logging.warning("DDC wake unconfirmed, using standard HDMI for this session")
                 self.accelerated = False
                 self.approval = None
-            else:
-                logging.info("DDC panel wake recovered on %s", name)
+        return False
 
+    def finish_wake(self, cancel=False):
+        """Serialize a new standby, compatibility decision or exit with pending DDC."""
+        check = self._wake_check
+        if check is not None:
+            if cancel:
+                check.cancelled.set()
+            check.join()
+            self._complete_wake(check)
 
     @staticmethod
     def _parse(text):
@@ -244,6 +310,7 @@ class HDMIManager:
         return restored
 
     def outputs_off(self):
+        self.finish_wake()
         self.accelerated = False
         if self.saved_states:
             return False

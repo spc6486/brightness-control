@@ -76,10 +76,13 @@ with tempfile.TemporaryDirectory() as tmp:
             assert json.loads(m.SETTINGS_FILE.read_text()).get("ddc_approval") == expected
         a._configure_ddc(a._ddc_button)
         assert not a.hdmi.approval
-        a.hdmi.accelerated = False
+        a.hdmi.finish_wake.assert_called_with(cancel=True)
+        # A late failure must be consumed before the approval dialog.
+        a.hdmi.finish_wake.side_effect = lambda: setattr(a.hdmi, "accelerated", False)
         a._configure_ddc(a._ddc_button)
         a._finish_ddc_test(token)
         assert not a.hdmi.approval
+        assert not a._ddc_dialog.call_args.args[0].startswith("Did the display")
         assert "ddc_approval" not in json.loads(m.SETTINGS_FILE.read_text())
     a.hdmi.outputs_restore.return_value = False
     a._retries_left = 3
